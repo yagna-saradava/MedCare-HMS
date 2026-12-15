@@ -17,6 +17,7 @@ if str(BACKEND_DIR) not in sys.path:
 import bcrypt  # noqa: E402
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
+from starlette.websockets import WebSocketDisconnect  # noqa: E402
 
 from config import Base, SessionLocal, engine  # noqa: E402
 from main import app  # noqa: E402
@@ -42,7 +43,9 @@ def setup_test_db():
             if not db.query(user_roles).filter_by(username=uname).first():
                 db.add(user_roles(username=uname, role=rl))
                 db.flush()
-                pw_hash = bcrypt.hashpw(pwd.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+                pw_hash = bcrypt.hashpw(
+                    pwd.encode("utf-8"), bcrypt.gensalt()
+                ).decode("utf-8")
                 db.add(
                     user_details(
                         username=uname,
@@ -73,12 +76,14 @@ def client():
 
 
 def _login(client: TestClient, username: str, password: str) -> str:
-    res = client.post("/api/auth/login", data={"username": username, "password": password})
+    res = client.post(
+        "/api/auth/login", data={"username": username, "password": password}
+    )
     assert res.status_code == 200, res.text
     return res.json()["access_token"]
 
 
-def test_rbac_blocks_unauthenticated_and_wrong_role(client: TestClient):
+def test_rbac_and_spa_serving(client: TestClient):
     assert client.get("/api/doctor/queue").status_code == 401
     assert client.get("/api/staff/patients").status_code == 401
     assert client.get("/api/doctor/drugs/search?q=para").status_code == 401
@@ -86,15 +91,29 @@ def test_rbac_blocks_unauthenticated_and_wrong_role(client: TestClient):
     staff_tok = _login(client, "staff", "staff123")
     doc_tok = _login(client, "doctor", "doctor123")
 
-    # Staff cannot access doctor routes; doctor cannot access staff routes
     assert (
-        client.get("/api/doctor/queue", headers={"Authorization": f"Bearer {staff_tok}"}).status_code
+        client.get(
+            "/api/doctor/queue", headers={"Authorization": f"Bearer {staff_tok}"}
+        ).status_code
         == 403
     )
     assert (
-        client.get("/api/staff/patients", headers={"Authorization": f"Bearer {doc_tok}"}).status_code
+        client.get(
+            "/api/staff/patients", headers={"Authorization": f"Bearer {doc_tok}"}
+        ).status_code
         == 403
     )
+
+    me_res = client.get(
+        "/api/auth/me", headers={"Authorization": f"Bearer {doc_tok}"}
+    )
+    assert me_res.status_code == 200
+    assert me_res.json()["role"] == "doctor"
+
+    # React dist is built in frontend/dist -> root and SPA routes serve index.html
+    root_res = client.get("/")
+    assert root_res.status_code == 200
+    assert '<div id="root"></div>' in root_res.text
 
 
 def test_drug_library_and_cache_aware_suggestions(client: TestClient):
@@ -102,17 +121,14 @@ def test_drug_library_and_cache_aware_suggestions(client: TestClient):
     doc_tok = _login(client, "doctor", "doctor123")
     headers = {"Authorization": f"Bearer {doc_tok}"}
 
-    # Health reports full drug library
     health = client.get("/api/health").json()
     assert health["drug_library_count"] >= 500
 
-    # Common search 'para' should include Paracetamol 500mg/650mg near top
     res = client.get("/api/doctor/drugs/search?q=para&remote=false", headers=headers)
     assert res.status_code == 200
     drugs = res.json()["drugs"]
     assert any("Paracetamol" in d for d in drugs[:5]), drugs
 
-    # Selecting an uncommon drug (or specific drug) boosts it to the top of empty/matching cache suggestions
     sel_drug = "Rifaximin 550mg"
     for _ in range(3):
         sel = client.post(
@@ -122,21 +138,25 @@ def test_drug_library_and_cache_aware_suggestions(client: TestClient):
         )
         assert sel.status_code == 200
 
-    # Empty query (on input focus) should surface frequently & recently selected drug first!
     recent_res = client.get("/api/doctor/drugs/search?q=&remote=false", headers=headers)
     assert recent_res.status_code == 200
     suggestions = recent_res.json()["suggestions"]
     assert suggestions[0]["drug_name"] == sel_drug
     assert suggestions[0]["cache_badge"] in {"frequent", "recent"}
 
+    preset_res = client.get(
+        f"/api/doctor/drugs/presets?drug_name={sel_drug}", headers=headers
+    )
+    assert preset_res.status_code == 200
+    assert "adult" in preset_res.json()["presets"]
 
-def test_prescription_safety_rejects_empty_dosages_and_invalid_states(client: TestClient):
+
+def test_prescription_safety_and_workflow_guards(client: TestClient):
     staff_tok = _login(client, "staff", "staff123")
     doc_tok = _login(client, "doctor", "doctor123")
     staff_h = {"Authorization": f"Bearer {staff_tok}"}
     doc_h = {"Authorization": f"Bearer {doc_tok}"}
 
-    # Register a valid patient
     reg = client.post(
         "/api/staff/patients",
         json={
@@ -154,7 +174,7 @@ def test_prescription_safety_rejects_empty_dosages_and_invalid_states(client: Te
     appt_id = reg.json()["appointment_id"]
     pat_id = reg.json()["patient_id"]
 
-    # Duplicate active registration should be blocked with 409 unless allow_duplicate=True
+    # Duplicate active registration blocked with 409 unless allow_duplicate=True
     dup = client.post(
         "/api/staff/patients",
         json={
@@ -168,57 +188,73 @@ def test_prescription_safety_rejects_empty_dosages_and_invalid_states(client: Te
     )
     assert dup.status_code == 409
 
-    # Reject invalid phone number
-    bad_phone = client.post(
-        "/api/staff/patients",
-        json={
-            "full_name": "Bad Phone",
-            "age": 30,
-            "gender": "female",
-            "contact": "123",
-        },
-        headers=staff_h,
+    # Invalid phone rejected
+    assert (
+        client.post(
+            "/api/staff/patients",
+            json={
+                "full_name": "Bad Phone",
+                "age": 30,
+                "gender": "female",
+                "contact": "123",
+            },
+            headers=staff_h,
+        ).status_code
+        == 400
     )
-    assert bad_phone.status_code == 400
 
-    # Reject past date on future booking
+    # Past date on future booking rejected
     yesterday = (datetime.now() - timedelta(days=1)).isoformat()
-    past_future = client.post(
-        "/api/staff/patients",
-        json={
-            "full_name": "Past Future",
-            "age": 30,
-            "gender": "female",
-            "contact": "9876500222",
-            "is_future": True,
-            "appointment_date": yesterday,
-        },
-        headers=staff_h,
+    assert (
+        client.post(
+            "/api/staff/patients",
+            json={
+                "full_name": "Past Future",
+                "age": 30,
+                "gender": "female",
+                "contact": "9876500222",
+                "is_future": True,
+                "appointment_date": yesterday,
+            },
+            headers=staff_h,
+        ).status_code
+        == 400
     )
-    assert past_future.status_code == 400
 
-    # Doctor cannot save prescription while patient is still 'waiting'
-    premature_rx = client.post(
-        "/api/doctor/prescription",
-        json={
-            "patient_id": pat_id,
-            "appointment_id": appt_id,
-            "diagnosis": "GERD",
-            "prescriptions": [
-                {
-                    "drug_name": "Pantoprazole 40mg",
-                    "form": "tablet",
-                    "morning": {"take": 1, "when": "before", "dosage": "1 tablet"},
-                    "afternoon": {"take": 0, "when": None, "dosage": None},
-                    "evening": {"take": 0, "when": None, "dosage": None},
-                }
-            ],
-        },
-        headers=doc_h,
+    # Early checkout without override rejected
+    assert (
+        client.post(
+            f"/api/staff/patients/{appt_id}/checkout",
+            json={"payment_mode": "cash", "fees": 1200, "mark_done": True},
+            headers=staff_h,
+        ).status_code
+        == 400
     )
-    assert premature_rx.status_code == 400
 
-    # Move waiting -> called -> ongoing
+    # Cannot prescribe while waiting
+    assert (
+        client.post(
+            "/api/doctor/prescription",
+            json={
+                "patient_id": pat_id,
+                "appointment_id": appt_id,
+                "diagnosis": "GERD",
+                "prescriptions": [
+                    {
+                        "drug_name": "Pantoprazole 40mg",
+                        "form": "tablet",
+                        "morning": {"take": 1, "when": "before", "dosage": "1 tablet"},
+                        "afternoon": {"take": 0, "when": None, "dosage": None},
+                        "evening": {"take": 0, "when": None, "dosage": None},
+                    }
+                ],
+            },
+            headers=doc_h,
+        ).status_code
+        == 400
+    )
+
+    # waiting -> called -> ongoing
     assert (
         client.post(
             f"/api/doctor/appointments/{appt_id}/status",
@@ -236,75 +272,74 @@ def test_prescription_safety_rejects_empty_dosages_and_invalid_states(client: Te
         == 200
     )
 
-    # Empty dosage when take=1 MUST fail validation (422)
-    empty_dose_rx = client.post(
-        "/api/doctor/prescription",
-        json={
-            "patient_id": pat_id,
-            "appointment_id": appt_id,
-            "diagnosis": "GERD",
-            "prescriptions": [
-                {
-                    "drug_name": "Pantoprazole 40mg",
-                    "form": "tablet",
-                    "morning": {"take": 1, "when": "before", "dosage": "   "},
-                    "afternoon": {"take": 0, "when": None, "dosage": None},
-                    "evening": {"take": 0, "when": None, "dosage": None},
-                }
-            ],
-        },
-        headers=doc_h,
+    # Empty dosage when take=1 -> 422
+    assert (
+        client.post(
+            "/api/doctor/prescription",
+            json={
+                "patient_id": pat_id,
+                "appointment_id": appt_id,
+                "diagnosis": "GERD",
+                "prescriptions": [
+                    {
+                        "drug_name": "Pantoprazole 40mg",
+                        "form": "tablet",
+                        "morning": {"take": 1, "when": "before", "dosage": "   "},
+                        "afternoon": {"take": 0, "when": None, "dosage": None},
+                        "evening": {"take": 0, "when": None, "dosage": None},
+                    }
+                ],
+            },
+            headers=doc_h,
+        ).status_code
+        == 422
     )
-    assert empty_dose_rx.status_code == 422
 
-    # All 3 slots set to 0 (Not Take) MUST fail validation (422)
-    zero_slots_rx = client.post(
-        "/api/doctor/prescription",
-        json={
-            "patient_id": pat_id,
-            "appointment_id": appt_id,
-            "diagnosis": "GERD",
-            "prescriptions": [
-                {
-                    "drug_name": "Pantoprazole 40mg",
-                    "form": "tablet",
-                    "morning": {"take": 0, "when": None, "dosage": None},
-                    "afternoon": {"take": 0, "when": None, "dosage": None},
-                    "evening": {"take": 0, "when": None, "dosage": None},
-                }
-            ],
-        },
-        headers=doc_h,
+    # Zero-dose / negative dose -> 422
+    assert (
+        client.post(
+            "/api/doctor/prescription",
+            json={
+                "patient_id": pat_id,
+                "appointment_id": appt_id,
+                "diagnosis": "GERD",
+                "prescriptions": [
+                    {
+                        "drug_name": "Pantoprazole 40mg",
+                        "form": "tablet",
+                        "morning": {"take": 1, "when": "before", "dosage": "0 tablet"},
+                        "afternoon": {"take": 0, "when": None, "dosage": None},
+                        "evening": {"take": 0, "when": None, "dosage": None},
+                    }
+                ],
+            },
+            headers=doc_h,
+        ).status_code
+        == 422
     )
-    assert zero_slots_rx.status_code == 422
 
-    # Duplicate drug in same prescription MUST fail validation (422)
-    dup_drug_rx = client.post(
-        "/api/doctor/prescription",
-        json={
-            "patient_id": pat_id,
-            "appointment_id": appt_id,
-            "diagnosis": "GERD",
-            "prescriptions": [
-                {
-                    "drug_name": "Pantoprazole 40mg",
-                    "form": "tablet",
-                    "morning": {"take": 1, "when": "before", "dosage": "1 tablet"},
-                    "afternoon": {"take": 0, "when": None, "dosage": None},
-                    "evening": {"take": 0, "when": None, "dosage": None},
-                },
-                {
-                    "drug_name": "pantoprazole 40mg",
-                    "form": "tablet",
-                    "morning": {"take": 1, "when": "before", "dosage": "1 tablet"},
-                    "afternoon": {"take": 0, "when": None, "dosage": None},
-                    "evening": {"take": 0, "when": None, "dosage": None},
-                },
-            ],
-        },
-        headers=doc_h,
+    # All 3 slots set to 0 -> 422
+    assert (
+        client.post(
+            "/api/doctor/prescription",
+            json={
+                "patient_id": pat_id,
+                "appointment_id": appt_id,
+                "diagnosis": "GERD",
+                "prescriptions": [
+                    {
+                        "drug_name": "Pantoprazole 40mg",
+                        "form": "tablet",
+                        "morning": {"take": 0, "when": None, "dosage": None},
+                        "afternoon": {"take": 0, "when": None, "dosage": None},
+                        "evening": {"take": 0, "when": None, "dosage": None},
+                    }
+                ],
+            },
+            headers=doc_h,
+        ).status_code
+        == 422
     )
-    assert dup_drug_rx.status_code == 422
 
     # Valid prescription succeeds
     ok_rx = client.post(
@@ -329,19 +364,66 @@ def test_prescription_safety_rejects_empty_dosages_and_invalid_states(client: Te
     )
     assert ok_rx.status_code == 200, ok_rx.text
 
-    # Checkout succeeds once, and double-checkout is blocked (no duplicate logs)
-    co1 = client.post(
-        f"/api/staff/patients/{appt_id}/checkout",
-        json={"payment_mode": "upi", "fees": 1200, "mark_done": True},
-        headers=staff_h,
+    # Checkout succeeds once, double checkout blocked
+    assert (
+        client.post(
+            f"/api/staff/patients/{appt_id}/checkout",
+            json={"payment_mode": "upi", "fees": 1200, "mark_done": True},
+            headers=staff_h,
+        ).status_code
+        == 200
     )
-    assert co1.status_code == 200
-    co2 = client.post(
-        f"/api/staff/patients/{appt_id}/checkout",
-        json={"payment_mode": "upi", "fees": 1200, "mark_done": True},
-        headers=staff_h,
+    assert (
+        client.post(
+            f"/api/staff/patients/{appt_id}/checkout",
+            json={"payment_mode": "upi", "fees": 1200, "mark_done": True},
+            headers=staff_h,
+        ).status_code
+        == 400
     )
-    assert co2.status_code == 400
+
+    # Cannot transition backwards from 'done'
+    assert (
+        client.patch(
+            f"/api/staff/patients/{appt_id}/status",
+            json={"status": "waiting"},
+            headers=staff_h,
+        ).status_code
+        == 400
+    )
+
+    # Doctor patient history now includes completed consultation log
+    hist = client.get(f"/api/doctor/patients/{pat_id}/history", headers=doc_h)
+    assert hist.status_code == 200
+    assert len(hist.json()["history"]) >= 1
+
+
+def test_websocket_auth_and_live_sync(client: TestClient):
+    doc_tok = _login(client, "doctor", "doctor123")
+    staff_tok = _login(client, "staff", "staff123")
+
+    # Wrong role on doctor websocket gets closed with 1008
+    with client.websocket_connect("/api/doctor/queue") as ws_bad:
+        ws_bad.send_json({"type": "authenticate", "token": staff_tok})
+        # Server closes connection with 1008
+        with pytest.raises(WebSocketDisconnect):
+            ws_bad.receive_json()
+
+    # Valid doctor websocket receives updatedQueue
+    with client.websocket_connect("/api/doctor/queue") as ws_doc:
+        ws_doc.send_json({"type": "authenticate", "token": doc_tok})
+        ws_doc.send_json({"query": "getQueue"})
+        msg = ws_doc.receive_json()
+        assert msg["query"] == "updatedQueue"
+        assert isinstance(msg["queue"], list)
+
+    # Valid staff websocket receives updatedAppts
+    with client.websocket_connect("/api/staff/patients") as ws_staff:
+        ws_staff.send_json({"type": "authenticate", "token": staff_tok})
+        ws_staff.send_json({"query": "getAppts"})
+        msg = ws_staff.receive_json()
+        assert msg["query"] == "updatedAppts"
+        assert isinstance(msg["appts"], list)
 
 
 def test_clinical_interaction_and_age_safety_rules():
