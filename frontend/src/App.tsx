@@ -3,6 +3,7 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import { ToastProvider } from './context/ToastContext';
 import { DoctorDashboard } from './pages/DoctorDashboard';
 import { LoginPage } from './pages/LoginPage';
+import { StaffDashboard } from './pages/StaffDashboard';
 import type { UserRole } from './types/hms';
 
 function ProtectedRoute({
@@ -38,10 +39,6 @@ function ProtectedRoute({
   return <>{children}</>;
 }
 
-function PlaceholderDashboard({ title }: { title: string }) {
-  return <div className="p-8 text-slate-700 font-semibold">{title}</div>;
-}
-
 export function App() {
   return (
     <ToastProvider>
@@ -61,7 +58,7 @@ export function App() {
               path="/staff"
               element={
                 <ProtectedRoute allowedRole="staff">
-                  <PlaceholderDashboard title="Staff Dashboard loading..." />
+                  <StaffDashboard />
                 </ProtectedRoute>
               }
             />
