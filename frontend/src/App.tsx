@@ -1,6 +1,7 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ToastProvider } from './context/ToastContext';
+import { DoctorDashboard } from './pages/DoctorDashboard';
 import { LoginPage } from './pages/LoginPage';
 import type { UserRole } from './types/hms';
 
@@ -52,7 +53,7 @@ export function App() {
               path="/doctor"
               element={
                 <ProtectedRoute allowedRole="doctor">
-                  <PlaceholderDashboard title="Doctor Dashboard loading..." />
+                  <DoctorDashboard />
                 </ProtectedRoute>
               }
             />
