@@ -9,6 +9,10 @@ ENV_PATH = Path(__file__).resolve().parent / ".env"
 load_dotenv(dotenv_path=ENV_PATH)
 
 DB_URL: str = os.getenv("DB_URL") or "postgresql://localhost/hms"
+if DB_URL.startswith("postgresql://"):
+    DB_URL = DB_URL.replace("postgresql://", "postgresql+psycopg2://", 1)
+elif DB_URL.startswith("postgres://"):
+    DB_URL = DB_URL.replace("postgres://", "postgresql+psycopg2://", 1)
 SECRET_KEY: str = os.getenv("SECRET_KEY") or "default_secret_key_change_in_prod"
 ALGO: str = os.getenv("ALGO") or "HS256"
 
